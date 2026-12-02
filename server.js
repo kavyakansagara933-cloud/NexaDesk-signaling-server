@@ -56,6 +56,13 @@ const MAX_FAILED_GLOBAL = positiveIntegerFromEnv(
 // Signaling messages are small; video and control data do not pass here.
 const MAX_MESSAGE_BYTES = 64 * 1024;
 
+// Flood limits: one address can't hog the server or farm relay logins.
+const MAX_CONNECTIONS_PER_IP = positiveIntegerFromEnv("MAX_CONNECTIONS_PER_IP", 20);
+const MAX_HOST_REGISTER_PER_IP = positiveIntegerFromEnv("MAX_HOST_REGISTER_PER_IP", 10);
+const MAX_MESSAGES_PER_WINDOW = positiveIntegerFromEnv("MAX_MESSAGES_PER_WINDOW", 150);
+const MESSAGE_WINDOW_MS = 5 * 1000;
+const MAX_ROOMS = positiveIntegerFromEnv("MAX_ROOMS", 500);
+
 // How often to check that WebSocket connections are still alive.
 const HEARTBEAT_MS = 30 * 1000;
 
@@ -285,6 +292,25 @@ function sendPairingError(socket, message) {
   send(socket, { type: "error", message });
 }
 
+// address -> open connections, and address -> recent host registrations
+const connectionsByAddress = new Map();
+const registerByAddress = new Map();
+
+function allowRegister(address, now) {
+  const recent = (registerByAddress.get(address) || []).filter(
+    (t) => now - t < FAIL_WINDOW_MS
+  );
+
+  if (recent.length >= MAX_HOST_REGISTER_PER_IP) {
+    registerByAddress.set(address, recent);
+    return false;
+  }
+
+  recent.push(now);
+  registerByAddress.set(address, recent);
+  return true;
+}
+
 /* ---------------- SERVER ---------------- */
 
 const wss = new WebSocketServer({
@@ -298,6 +324,16 @@ wss.on("connection", (socket, request) => {
   socket.role = null;
   socket.clientAddress = getClientAddress(request);
   socket.isAlive = true;
+  socket.msgCount = 0;
+  socket.msgWindowStart = Date.now();
+
+  const openFromAddress =
+    (connectionsByAddress.get(socket.clientAddress) || 0) + 1;
+  connectionsByAddress.set(socket.clientAddress, openFromAddress);
+
+  if (openFromAddress > MAX_CONNECTIONS_PER_IP) {
+    socket.close(1013, "Too many connections");
+  }
 
   // A pong means the connection is still alive.
   socket.on("pong", () => {
@@ -305,6 +341,19 @@ wss.on("connection", (socket, request) => {
   });
 
   socket.on("message", async (raw, isBinary) => {
+    // Per-connection flood limit.
+    const nowMs = Date.now();
+
+    if (nowMs - socket.msgWindowStart > MESSAGE_WINDOW_MS) {
+      socket.msgWindowStart = nowMs;
+      socket.msgCount = 0;
+    }
+
+    if (++socket.msgCount > MAX_MESSAGES_PER_WINDOW) {
+      socket.terminate();
+      return;
+    }
+
     if (isBinary) {
       sendPairingError(socket, "Binary messages are not supported.");
       return;
@@ -334,6 +383,16 @@ wss.on("connection", (socket, request) => {
       case "host-register": {
         if (socket.role && socket.role !== "host") {
           sendPairingError(socket, "This connection is already registered as a client.");
+          return;
+        }
+
+        if (!allowRegister(socket.clientAddress, Date.now())) {
+          sendPairingError(socket, "Too many requests. Try again in a minute.");
+          return;
+        }
+
+        if (rooms.size >= MAX_ROOMS) {
+          sendPairingError(socket, "Server is busy. Try again later.");
           return;
         }
 
@@ -421,14 +480,45 @@ wss.on("connection", (socket, request) => {
         // Send the Client its ICE configuration before the Host is told to
         // create an offer. The Android client also queues an early offer as
         // a second line of defence against cross-socket timing races.
+        const clientIceServers = await getIceServers();
+
+        // The client may have left while the relay details were fetched.
+        if (rooms.get(code) !== room || room.clientSocket !== socket) {
+          return;
+        }
+
         send(socket, {
           type: "joined",
           code,
-          iceServers: await getIceServers(),
+          iceServers: clientIceServers,
         });
         send(room.hostSocket, { type: "peer-joined" });
 
         console.log(`[room ${code}] client joined`);
+        break;
+      }
+
+      /* ---------- HOST DECLINES THE CLIENT ---------- */
+
+      case "host-reject": {
+        const room = socket.role === "host" ? rooms.get(socket.roomCode) : null;
+
+        if (!room || !room.clientSocket) {
+          return;
+        }
+
+        const declined = room.clientSocket;
+
+        // The code stays usable for the next device.
+        room.clientSocket = null;
+        room.createdAt = Date.now();
+        declined.roomCode = null;
+        declined.role = null;
+
+        sendPairingError(declined, "The host declined the connection.");
+        declined.close();
+
+        console.log(`[room ${socket.roomCode}] host declined the client`);
         break;
       }
 
@@ -459,20 +549,35 @@ wss.on("connection", (socket, request) => {
           ? room.clientSocket
           : room.hostSocket;
 
-        send(target, { ...msg, from: socket.role });
+        // Forward only the expected field, never arbitrary extras.
+        const payload = { type: msg.type, from: socket.role };
+
+        if (msg.type === "offer") payload.offer = msg.offer;
+        if (msg.type === "answer") payload.answer = msg.answer;
+        if (msg.type === "ice-candidate") payload.candidate = msg.candidate;
+
+        send(target, payload);
         break;
       }
 
       /* ---------- UNKNOWN MESSAGE ---------- */
 
       default:
-        sendPairingError(socket, `Unknown message type: ${msg.type}`);
+        sendPairingError(socket, "Unknown message type");
     }
   });
 
   /* ---------- DISCONNECTION ---------- */
 
   socket.on("close", () => {
+    const stillOpen = (connectionsByAddress.get(socket.clientAddress) || 1) - 1;
+
+    if (stillOpen <= 0) {
+      connectionsByAddress.delete(socket.clientAddress);
+    } else {
+      connectionsByAddress.set(socket.clientAddress, stillOpen);
+    }
+
     const code = socket.roomCode;
     if (!code) {
       return;
@@ -565,6 +670,16 @@ const cleanup = setInterval(() => {
     }
   }
 
+  for (const [address, list] of registerByAddress) {
+    const recent = list.filter((t) => now - t < FAIL_WINDOW_MS);
+
+    if (recent.length === 0) {
+      registerByAddress.delete(address);
+    } else {
+      registerByAddress.set(address, recent);
+    }
+  }
+
   for (const [address, record] of failedByAddress) {
     record.fails = record.fails.filter(
       (timestamp) => now - timestamp < FAIL_WINDOW_MS
@@ -591,3 +706,22 @@ wss.on("close", () => {
 });
 
 console.log(`NexaDesk signaling server listening on port ${PORT}`);
+
+// A bug in one message must never take the whole server down.
+process.on("unhandledRejection", (error) => {
+  console.error("Unhandled rejection:", error);
+});
+
+process.on("uncaughtException", (error) => {
+  console.error("Uncaught exception:", error);
+});
+
+// Render sends SIGTERM on restart: tell everyone, then stop cleanly.
+process.on("SIGTERM", () => {
+  for (const code of [...rooms.keys()]) {
+    closeRoom(code, "server restarting");
+  }
+
+  wss.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 2000).unref();
+});
